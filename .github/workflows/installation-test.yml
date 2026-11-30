@@ -50,7 +50,10 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $base = 'https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64'
-          $index = (Invoke-WebRequest "$base/latest-releases.yaml" -UseBasicParsing).Content
+          # Served as application/octet-stream, so .Content would be bytes; read it as text
+          $idx = Join-Path $env:RUNNER_TEMP 'latest-releases.yaml'
+          Invoke-WebRequest "$base/latest-releases.yaml" -OutFile $idx -UseBasicParsing
+          $index = Get-Content $idx -Raw
           $file = [regex]::Match($index, 'alpine-minirootfs-[\d.]+-x86_64\.tar\.gz').Value
           if (-not $file) { throw "No minirootfs listed in $base/latest-releases.yaml" }
           Write-Host "Root filesystem: $file"
@@ -190,7 +193,9 @@ jobs:
         if: failure() && runner.os == 'Windows'
         shell: pwsh
         run: |
-          wsl -d $env:WSL_DISTRO -u root -- tail -n 200 /var/log/dockerd-ci.log
+          if ((wsl -l -q) -replace "`0", '' -contains $env:WSL_DISTRO) {
+            wsl -d $env:WSL_DISTRO -u root -- tail -n 200 /var/log/dockerd-ci.log
+          } else { Write-Host "No $env:WSL_DISTRO distro: an earlier WSL step failed" }
 
       - name: Cleanup
         if: always()
