@@ -16,6 +16,9 @@ jobs:
     env:
       # WSL distro that hosts the Linux Docker Engine on the Windows job
       WSL_DISTRO: docker-ci
+      # Every step (including diagnostics and cleanup) must see the same port, or
+      # compose recreates the front door on the default port 80
+      EMONDRIAN_PORT: ${{ matrix.port }}
 
     strategy:
       fail-fast: false
@@ -111,8 +114,6 @@ jobs:
 
           "DOCKER_HOST=tcp://${ip}:2375"     >> $env:GITHUB_ENV
           "COMPOSE_CONVERT_WINDOWS_PATHS=1" >> $env:GITHUB_ENV
-          # Published ports live in the WSL VM; use its address for the health check
-          "EMONDRIAN_HOST=$ip"              >> $env:GITHUB_ENV
 
       # Verify Docker is available and runs Linux containers
       - name: Check Docker
@@ -147,8 +148,6 @@ jobs:
       # Linux installation
       - name: Install on Linux
         if: runner.os == 'Linux'
-        env:
-          EMONDRIAN_PORT: ${{ matrix.port }}
         shell: bash
         run: |
           chmod +x setup.sh
@@ -157,54 +156,19 @@ jobs:
       # Windows installation
       - name: Install on Windows
         if: runner.os == 'Windows'
-        env:
-          EMONDRIAN_PORT: ${{ matrix.port }}
         shell: pwsh
         run: |
           powershell -ExecutionPolicy Bypass -File .\windows-setup.ps1
 
-      # Explicitly rebuild and start all services
-      - name: Build and start containers
-        shell: bash
-        run: |
-          docker compose up -d --build
-
-      # Verify the application responds on the port this OS was installed with
+      # The setup scripts already wait for the web interface; this is a final
+      # independent check on the port users open (WSL forwards localhost)
       - name: Verify installation
         shell: bash
-        timeout-minutes: 4
-        env:
-          EMONDRIAN_PORT: ${{ matrix.port }}
+        timeout-minutes: 3
         run: |
-          # localhost first: it is what users open (WSL forwards it on Windows).
-          # The WSL VM address is the fallback on Windows.
-          urls=("http://localhost:${EMONDRIAN_PORT}/")
-          [ -n "${EMONDRIAN_HOST:-}" ] && urls+=("http://${EMONDRIAN_HOST}:${EMONDRIAN_PORT}/")
-          echo "Waiting for: ${urls[*]}"
-
-          for i in {1..60}; do
-            for url in "${urls[@]}"; do
-              # Time limits, so an unanswered connection fails instead of hanging
-              if curl --fail --silent --show-error --connect-timeout 5 --max-time 10 \
-                   -o /dev/null "$url" 2> /tmp/curl.err; then
-                echo "eMondrian is responding at $url"
-                exit 0
-              fi
-              (( i % 6 == 0 )) && echo "  [$((i * 10))s] $url: $(cat /tmp/curl.err)"
-            done
-            sleep 10
-          done
-
-          echo "eMondrian failed to become ready"
-          docker compose ps
-          docker compose logs --tail=100
-          if [ -n "${WSL_DISTRO:-}" ] && [ "$RUNNER_OS" = "Windows" ]; then
-            echo "From inside WSL (separates 'not ready' from 'not reachable'):"
-            wsl.exe -d "$WSL_DISTRO" -u root -- wget -q -O /dev/null -T 5 \
-              "http://127.0.0.1:${EMONDRIAN_PORT}/" && echo "  reachable inside WSL" \
-              || echo "  not reachable inside WSL either"
-          fi
-          exit 1
+          curl --fail --silent --show-error --retry 12 --retry-delay 5 --retry-all-errors \
+            --connect-timeout 5 --max-time 10 -o /dev/null "http://localhost:${EMONDRIAN_PORT}/"
+          echo "eMondrian is responding on port ${EMONDRIAN_PORT}"
 
       - name: Diagnostics
         if: failure()
