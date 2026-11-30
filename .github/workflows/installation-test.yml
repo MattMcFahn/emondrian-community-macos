@@ -172,22 +172,38 @@ jobs:
       # Verify the application responds on the port this OS was installed with
       - name: Verify installation
         shell: bash
+        timeout-minutes: 4
         env:
           EMONDRIAN_PORT: ${{ matrix.port }}
         run: |
-          url="http://${EMONDRIAN_HOST:-localhost}:${EMONDRIAN_PORT}/"
-          echo "Waiting for $url"
+          # localhost first: it is what users open (WSL forwards it on Windows).
+          # The WSL VM address is the fallback on Windows.
+          urls=("http://localhost:${EMONDRIAN_PORT}/")
+          [ -n "${EMONDRIAN_HOST:-}" ] && urls+=("http://${EMONDRIAN_HOST}:${EMONDRIAN_PORT}/")
+          echo "Waiting for: ${urls[*]}"
+
           for i in {1..60}; do
-            if curl --fail --silent "$url" > /dev/null; then
-              echo "eMondrian is responding"
-              exit 0
-            fi
+            for url in "${urls[@]}"; do
+              # Time limits, so an unanswered connection fails instead of hanging
+              if curl --fail --silent --show-error --connect-timeout 5 --max-time 10 \
+                   -o /dev/null "$url" 2> /tmp/curl.err; then
+                echo "eMondrian is responding at $url"
+                exit 0
+              fi
+              (( i % 6 == 0 )) && echo "  [$((i * 10))s] $url: $(cat /tmp/curl.err)"
+            done
             sleep 10
           done
 
           echo "eMondrian failed to become ready"
           docker compose ps
           docker compose logs --tail=100
+          if [ -n "${WSL_DISTRO:-}" ] && [ "$RUNNER_OS" = "Windows" ]; then
+            echo "From inside WSL (separates 'not ready' from 'not reachable'):"
+            wsl.exe -d "$WSL_DISTRO" -u root -- wget -q -O /dev/null -T 5 \
+              "http://127.0.0.1:${EMONDRIAN_PORT}/" && echo "  reachable inside WSL" \
+              || echo "  not reachable inside WSL either"
+          fi
           exit 1
 
       - name: Diagnostics
