@@ -132,7 +132,12 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $files = docker run --rm -v "${PWD}:/w" alpine ls /w
+          # docker run does not convert Windows paths (only compose does, via
+          # COMPOSE_CONVERT_WINDOWS_PATHS), so pass the /d/... form compose sends
+          $p = $PWD.Path
+          $linuxPath = '/' + $p.Substring(0, 1).ToLower() + $p.Substring(2).Replace('\', '/')
+          Write-Host "Mounting $linuxPath"
+          $files = docker run --rm -v "${linuxPath}:/w" alpine ls /w
           $files
           if (-not ($files -match 'docker-compose.yml')) {
             Write-Error "Bind mount of the workspace is empty: Windows path translation is not working"
