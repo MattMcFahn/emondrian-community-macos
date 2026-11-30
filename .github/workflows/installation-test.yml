@@ -44,38 +44,58 @@ jobs:
 
       # Windows Docker environment: the runner's preinstalled Docker only runs
       # Windows containers, so run a Linux Docker Engine inside WSL 2 instead.
-      - name: Setup WSL 2 with Docker on Windows
+      - name: Setup WSL 2 on Windows
         if: runner.os == 'Windows'
-        uses: Particular/setup-wsl-action@v1
+        uses: Vampire/setup-wsl@v7
         with:
-          memory: 10GB
+          distribution: Ubuntu-24.04
+          wsl-version: 2
+          additional-packages: docker.io
 
-      # Make the WSL daemon reachable from the Windows docker CLI, so that
-      # windows-setup.ps1 and docker compose talk to the Linux engine.
-      - name: Expose WSL Docker to Windows
+      # Start dockerd in WSL and make it reachable from the Windows docker CLI,
+      # so that windows-setup.ps1 and docker compose talk to the Linux engine.
+      - name: Start WSL Docker and expose it to Windows
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          WSL_DISTRO: Ubuntu-24.04
         run: |
-          if (-not $env:WSL_DISTRIBUTION -or -not $env:WSL_IP) {
-            Write-Error "setup-wsl-action did not export WSL_DISTRIBUTION / WSL_IP"
+          $d = $env:WSL_DISTRO
+
+          # Compose sends D:\... bind paths as /d/...; WSL mounts D: at /mnt/d.
+          # Stop any dockerd the package install started, so ours can own the socket.
+          wsl -d $d -u root -- sh -c 'ln -sfn /mnt/d /d; (systemctl stop docker docker.socket || service docker stop) >/dev/null 2>&1 || true'
+
+          # The WSL VM's address (read before dockerd adds docker0)
+          $ip = (wsl -d $d -u root -- sh -c "ip -4 -o addr show eth0 | awk '{print `$4}' | cut -d/ -f1").Trim()
+          if (-not $ip) { Write-Error "Could not read the WSL eth0 address"; exit 1 }
+          Write-Host "WSL IP: $ip"
+
+          # Run dockerd as a long-lived wsl.exe process: it keeps the distro
+          # alive for later steps (the runner only reaps it at job end).
+          # Unauthenticated TCP is acceptable only on a throwaway runner.
+          Start-Process -FilePath wsl.exe -WindowStyle Hidden -ArgumentList @(
+            '-d', $d, '-u', 'root', '--', 'sh', '-c',
+            '"dockerd -H unix:///var/run/docker.sock -H tcp://0.0.0.0:2375 > /var/log/dockerd-ci.log 2>&1"'
+          )
+
+          $env:DOCKER_HOST = "tcp://${ip}:2375"
+          $ready = $false
+          foreach ($i in 1..60) {
+            docker info *> $null
+            if ($LASTEXITCODE -eq 0) { $ready = $true; break }
+            Start-Sleep -Seconds 1
+          }
+          if (-not $ready) {
+            wsl -d $d -u root -- cat /var/log/dockerd-ci.log
+            Write-Error "dockerd in WSL did not become reachable at $env:DOCKER_HOST"
             exit 1
           }
-          wsl -d $env:WSL_DISTRIBUTION -u root -- sh -c @'
-            set -e
-            # Compose sends D:\... bind paths as /d/...; WSL mounts D: at /mnt/d
-            ln -sfn /mnt/d /d
-            (systemctl stop docker docker.socket || service docker stop) 2>/dev/null || true
-            nohup dockerd -H unix:///var/run/docker.sock -H tcp://0.0.0.0:2375 \
-              > /var/log/dockerd-ci.log 2>&1 &
-            for i in $(seq 1 30); do docker info >/dev/null 2>&1 && exit 0; sleep 1; done
-            cat /var/log/dockerd-ci.log
-            exit 1
-          '@
-          # Unauthenticated TCP is acceptable only on a throwaway runner
-          "DOCKER_HOST=tcp://$($env:WSL_IP):2375" >> $env:GITHUB_ENV
-          "COMPOSE_CONVERT_WINDOWS_PATHS=1"         >> $env:GITHUB_ENV
+
+          "DOCKER_HOST=tcp://${ip}:2375"     >> $env:GITHUB_ENV
+          "COMPOSE_CONVERT_WINDOWS_PATHS=1" >> $env:GITHUB_ENV
           # Published ports live in the WSL VM; use its address for the health check
-          "EMONDRIAN_HOST=$($env:WSL_IP)"           >> $env:GITHUB_ENV
+          "EMONDRIAN_HOST=$ip"              >> $env:GITHUB_ENV
 
       # Verify Docker is available and runs Linux containers
       - name: Check Docker
@@ -168,9 +188,7 @@ jobs:
         if: failure() && runner.os == 'Windows'
         shell: pwsh
         run: |
-          if ($env:WSL_DISTRIBUTION) {
-            wsl -d $env:WSL_DISTRIBUTION -u root -- tail -n 200 /var/log/dockerd-ci.log
-          }
+          wsl -d Ubuntu-24.04 -u root -- tail -n 200 /var/log/dockerd-ci.log
 
       - name: Cleanup
         if: always()
