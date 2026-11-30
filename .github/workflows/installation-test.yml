@@ -13,32 +13,108 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
 
+    env:
+      # WSL distro that hosts the Linux Docker Engine on the Windows job
+      WSL_DISTRO: docker-ci
+      # Every step (including diagnostics and cleanup) must see the same port, or
+      # compose recreates the front door on the default port 80
+      EMONDRIAN_PORT: ${{ matrix.port }}
+
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: linux
             runner: ubuntu-latest
+            port: 80
           - os: windows
-            runner: windows-latest
-          - os: macos
-            runner: macos-latest
+            # Pinned: WSL 2 (nested virtualization) is needed for Linux containers
+            runner: windows-2025
+            port: 8081
+          # macOS is deliberately not tested here. Docker on macOS needs a Linux
+          # VM, and GitHub's Apple Silicon runners have no nested virtualization,
+          # so no VM can start (Colima, Lima, Docker Desktop alike). The only
+          # hosted workaround, the Intel macos-15-intel runner, is slow, does not
+          # test Apple Silicon, and is retired in Aug 2027. Revisit if GitHub
+          # enables nested virtualization on arm64 macOS runners.
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # macOS Docker environment
-      - name: Setup Docker on macOS
-        if: runner.os == 'macOS'
-        shell: bash
+      # Windows Docker environment: the runner's preinstalled Docker only runs
+      # Windows containers, so run a Linux Docker Engine inside WSL 2 instead.
+      # The distro only has to host dockerd, so import a ~3 MB Alpine root
+      # filesystem directly rather than installing a full Ubuntu distribution.
+      - name: Create WSL 2 distro with Docker
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 10
         run: |
-          brew install bash docker docker-compose colima
-          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
-          colima start --cpu 4 --memory 5 --disk 50
-          docker context use colima
+          $ErrorActionPreference = 'Stop'
+          $base = 'https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64'
+          # Served as application/octet-stream, so .Content would be bytes; read it as text
+          $idx = Join-Path $env:RUNNER_TEMP 'latest-releases.yaml'
+          Invoke-WebRequest "$base/latest-releases.yaml" -OutFile $idx -UseBasicParsing
+          $index = Get-Content $idx -Raw
+          $file = [regex]::Match($index, 'alpine-minirootfs-[\d.]+-x86_64\.tar\.gz').Value
+          if (-not $file) { throw "No minirootfs listed in $base/latest-releases.yaml" }
+          Write-Host "Root filesystem: $file"
+          $tar = Join-Path $env:RUNNER_TEMP $file
+          Invoke-WebRequest "$base/$file" -OutFile $tar -UseBasicParsing
 
-      # Verify Docker is available
+          wsl --version
+          wsl --import $env:WSL_DISTRO (Join-Path $env:RUNNER_TEMP 'wsl-docker-ci') $tar --version 2
+          if ($LASTEXITCODE -ne 0) { throw "wsl --import failed" }
+
+          wsl -d $env:WSL_DISTRO -u root -- apk add --no-cache docker
+          if ($LASTEXITCODE -ne 0) { throw "apk add docker failed" }
+
+      # Start dockerd in WSL and make it reachable from the Windows docker CLI,
+      # so that windows-setup.ps1 and docker compose talk to the Linux engine.
+      - name: Start WSL Docker and expose it to Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $d = $env:WSL_DISTRO
+
+          # Compose sends D:\... bind paths as /d/...; WSL mounts D: at /mnt/d.
+          # dockerd needs a cgroup hierarchy; mount cgroup v2 if WSL has not.
+          wsl -d $d -u root -- sh -c 'ln -sfn /mnt/d /d; mountpoint -q /sys/fs/cgroup || mount -t cgroup2 cgroup2 /sys/fs/cgroup'
+
+          # The WSL VM's address (read before dockerd adds docker0)
+          # Parsed here, not with awk: wsl.exe runs commands through another shell,
+          # which expanded awk's $2 to nothing
+          $ipOut = (wsl -d $d -u root -- ip -4 addr show eth0) -join "`n"
+          $ip = [regex]::Match($ipOut, 'inet (\d+\.\d+\.\d+\.\d+)').Groups[1].Value
+          if (-not $ip) { Write-Error "Could not read the WSL eth0 address"; exit 1 }
+          Write-Host "WSL IP: $ip"
+
+          # Run dockerd as a long-lived wsl.exe process: it keeps the distro
+          # alive for later steps (the runner only reaps it at job end).
+          # Unauthenticated TCP is acceptable only on a throwaway runner.
+          Start-Process -FilePath wsl.exe -WindowStyle Hidden -ArgumentList @(
+            '-d', $d, '-u', 'root', '--', 'sh', '-c',
+            '"dockerd --tls=false -H unix:///var/run/docker.sock -H tcp://0.0.0.0:2375 > /var/log/dockerd-ci.log 2>&1"'
+          )
+
+          $env:DOCKER_HOST = "tcp://${ip}:2375"
+          $ready = $false
+          foreach ($i in 1..60) {
+            docker info *> $null
+            if ($LASTEXITCODE -eq 0) { $ready = $true; break }
+            Start-Sleep -Seconds 1
+          }
+          if (-not $ready) {
+            wsl -d $d -u root -- cat /var/log/dockerd-ci.log
+            Write-Error "dockerd in WSL did not become reachable at $env:DOCKER_HOST"
+            exit 1
+          }
+
+          "DOCKER_HOST=tcp://${ip}:2375"     >> $env:GITHUB_ENV
+          "COMPOSE_CONVERT_WINDOWS_PATHS=1" >> $env:GITHUB_ENV
+
       - name: Check Docker
         shell: bash
         run: |
@@ -61,35 +137,15 @@ jobs:
         run: |
           powershell -ExecutionPolicy Bypass -File .\windows-setup.ps1
 
-      # macOS installation
-      - name: Install on macOS
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          bash ./setup.sh
-
-      # Explicitly rebuild and start all services
-      - name: Build and start containers
-        shell: bash
-        run: |
-          docker compose up -d --build
-
-      # Verify the application responds
+      # The setup scripts already wait for the web interface; this is a final
+      # independent check on the port users open (WSL forwards localhost)
       - name: Verify installation
         shell: bash
+        timeout-minutes: 3
         run: |
-          for i in {1..60}; do
-            if curl --fail --silent http://localhost/ > /dev/null; then
-              echo "eMondrian is responding"
-              exit 0
-            fi
-            sleep 10
-          done
-
-          echo "eMondrian failed to become ready"
-          docker compose ps
-          docker compose logs --tail=100
-          exit 1
+          curl --fail --silent --show-error --retry 12 --retry-delay 5 --retry-all-errors \
+            --connect-timeout 5 --max-time 10 -o /dev/null "http://localhost:${EMONDRIAN_PORT}/"
+          echo "eMondrian is responding on port ${EMONDRIAN_PORT}"
 
       - name: Diagnostics
         if: failure()
@@ -97,6 +153,12 @@ jobs:
         run: |
           docker compose ps || true
           docker compose logs --tail=200 || true
+
+      - name: WSL Docker daemon log
+        if: failure() && runner.os == 'Windows'
+        continue-on-error: true
+        shell: pwsh
+        run: wsl -d $env:WSL_DISTRO -u root -- tail -n 200 /var/log/dockerd-ci.log
 
       - name: Cleanup
         if: always()
