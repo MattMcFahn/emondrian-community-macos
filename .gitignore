@@ -9,3 +9,5 @@ auth/state/
 auth/security/security.properties
 auth/emondrian/mondrian.properties.mine
 __pycache__/
+
+.idea

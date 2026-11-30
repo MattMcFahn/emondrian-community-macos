@@ -198,6 +198,12 @@ function Get-DockerDesktopExecutable {
 }
 
 function Test-DockerDaemon {
+    # Windows PowerShell 5.1 turns redirected stderr from a native command into
+    # errors, which "Stop" makes fatal. docker info prints WARNING lines on
+    # stderr (insecure TCP, no swap limit, ...) even when the daemon is fine,
+    # so judge by the exit code alone.
+    $ErrorActionPreference = "Continue"
+
     try {
         & docker info *> $null
 
@@ -205,6 +211,19 @@ function Test-DockerDaemon {
     }
     catch {
         return $false
+    }
+}
+
+function Assert-LinuxContainers {
+    # See Test-DockerDaemon: stderr warnings must not abort the check
+    $ErrorActionPreference = "Continue"
+    $OsType = (& docker info --format '{{.OSType}}' 2> $null | Out-String).Trim()
+
+    if ($OsType -ne "linux") {
+        Write-Host ""
+        Write-Host "Docker is running '$OsType' containers, but eMondrian needs Linux containers."
+        Write-Host "In Docker Desktop, right-click the tray icon and choose 'Switch to Linux containers...'."
+        Fail "Docker is not in Linux containers mode."
     }
 }
 
@@ -709,6 +728,7 @@ Ensure-Wsl
 
 Ensure-DockerDesktop
 Start-DockerDesktopAndWait
+Assert-LinuxContainers
 Ensure-DockerCompose
 
 # ============================================================
