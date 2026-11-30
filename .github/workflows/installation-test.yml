@@ -81,7 +81,10 @@ jobs:
           wsl -d $d -u root -- sh -c 'ln -sfn /mnt/d /d; mountpoint -q /sys/fs/cgroup || mount -t cgroup2 cgroup2 /sys/fs/cgroup'
 
           # The WSL VM's address (read before dockerd adds docker0)
-          $ip = (wsl -d $d -u root -- sh -c "ip -4 addr show eth0 | awk '/inet /{print `$2}' | cut -d/ -f1").Trim()
+          # Parsed here, not with awk: wsl.exe runs commands through another shell,
+          # which expanded awk's $2 to nothing
+          $ipOut = (wsl -d $d -u root -- ip -4 addr show eth0) -join "`n"
+          $ip = [regex]::Match($ipOut, 'inet (\d+\.\d+\.\d+\.\d+)').Groups[1].Value
           if (-not $ip) { Write-Error "Could not read the WSL eth0 address"; exit 1 }
           Write-Host "WSL IP: $ip"
 
@@ -90,7 +93,7 @@ jobs:
           # Unauthenticated TCP is acceptable only on a throwaway runner.
           Start-Process -FilePath wsl.exe -WindowStyle Hidden -ArgumentList @(
             '-d', $d, '-u', 'root', '--', 'sh', '-c',
-            '"dockerd -H unix:///var/run/docker.sock -H tcp://0.0.0.0:2375 > /var/log/dockerd-ci.log 2>&1"'
+            '"dockerd --tls=false -H unix:///var/run/docker.sock -H tcp://0.0.0.0:2375 > /var/log/dockerd-ci.log 2>&1"'
           )
 
           $env:DOCKER_HOST = "tcp://${ip}:2375"
