@@ -21,7 +21,8 @@ jobs:
             runner: ubuntu-latest
             port: 80
           - os: windows
-            runner: windows-latest
+            # Pinned: WSL 2 (nested virtualization) is needed for Linux containers
+            runner: windows-2025
             port: 8081
           - os: macos
             runner: macos-latest
@@ -41,13 +42,65 @@ jobs:
           colima start --cpu 4 --memory 5 --disk 50
           docker context use colima
 
-      # Verify Docker is available
+      # Windows Docker environment: the runner's preinstalled Docker only runs
+      # Windows containers, so run a Linux Docker Engine inside WSL 2 instead.
+      - name: Setup WSL 2 with Docker on Windows
+        if: runner.os == 'Windows'
+        uses: Particular/setup-wsl-action@v1
+        with:
+          memory: 10GB
+
+      # Make the WSL daemon reachable from the Windows docker CLI, so that
+      # windows-setup.ps1 and docker compose talk to the Linux engine.
+      - name: Expose WSL Docker to Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not $env:WSL_DISTRIBUTION -or -not $env:WSL_IP) {
+            Write-Error "setup-wsl-action did not export WSL_DISTRIBUTION / WSL_IP"
+            exit 1
+          }
+          wsl -d $env:WSL_DISTRIBUTION -u root -- sh -c @'
+            set -e
+            # Compose sends D:\... bind paths as /d/...; WSL mounts D: at /mnt/d
+            ln -sfn /mnt/d /d
+            (systemctl stop docker docker.socket || service docker stop) 2>/dev/null || true
+            nohup dockerd -H unix:///var/run/docker.sock -H tcp://0.0.0.0:2375 \
+              > /var/log/dockerd-ci.log 2>&1 &
+            for i in $(seq 1 30); do docker info >/dev/null 2>&1 && exit 0; sleep 1; done
+            cat /var/log/dockerd-ci.log
+            exit 1
+          '@
+          # Unauthenticated TCP is acceptable only on a throwaway runner
+          "DOCKER_HOST=tcp://$($env:WSL_IP):2375" >> $env:GITHUB_ENV
+          "COMPOSE_CONVERT_WINDOWS_PATHS=1"         >> $env:GITHUB_ENV
+          # Published ports live in the WSL VM; use its address for the health check
+          "EMONDRIAN_HOST=$($env:WSL_IP)"           >> $env:GITHUB_ENV
+
+      # Verify Docker is available and runs Linux containers
       - name: Check Docker
         shell: bash
         run: |
           docker version
           docker compose version
           docker info
+          os_type="$(docker info --format '{{.OSType}}')"
+          if [ "$os_type" != "linux" ]; then
+            echo "Docker is running $os_type containers; eMondrian needs Linux containers"
+            exit 1
+          fi
+
+      # Bind mounts must resolve on Windows, or ClickHouse init and schema mounts break
+      - name: Check bind mounts
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $files = docker run --rm -v "${PWD}:/w" alpine ls /w
+          $files
+          if (-not ($files -match 'docker-compose.yml')) {
+            Write-Error "Bind mount of the workspace is empty: Windows path translation is not working"
+            exit 1
+          }
 
       # Linux installation
       - name: Install on Linux
@@ -83,12 +136,16 @@ jobs:
         run: |
           docker compose up -d --build
 
-      # Verify the application responds
+      # Verify the application responds on the port this OS was installed with
       - name: Verify installation
         shell: bash
+        env:
+          EMONDRIAN_PORT: ${{ matrix.port }}
         run: |
+          url="http://${EMONDRIAN_HOST:-localhost}:${EMONDRIAN_PORT}/"
+          echo "Waiting for $url"
           for i in {1..60}; do
-            if curl --fail --silent http://localhost/ > /dev/null; then
+            if curl --fail --silent "$url" > /dev/null; then
               echo "eMondrian is responding"
               exit 0
             fi
@@ -106,6 +163,14 @@ jobs:
         run: |
           docker compose ps || true
           docker compose logs --tail=200 || true
+
+      - name: WSL Docker daemon log
+        if: failure() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if ($env:WSL_DISTRIBUTION) {
+            wsl -d $env:WSL_DISTRIBUTION -u root -- tail -n 200 /var/log/dockerd-ci.log
+          }
 
       - name: Cleanup
         if: always()
