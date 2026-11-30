@@ -215,15 +215,9 @@ function Test-DockerDaemon {
 }
 
 function Assert-LinuxContainers {
-    $OsType = ""
-
-    try {
-        $ErrorActionPreference = "Continue"
-        $OsType = (& docker info --format '{{.OSType}}' 2> $null | Out-String).Trim()
-    }
-    catch {
-        $OsType = ""
-    }
+    # See Test-DockerDaemon: stderr warnings must not abort the check
+    $ErrorActionPreference = "Continue"
+    $OsType = (& docker info --format '{{.OSType}}' 2> $null | Out-String).Trim()
 
     if ($OsType -ne "linux") {
         Write-Host ""

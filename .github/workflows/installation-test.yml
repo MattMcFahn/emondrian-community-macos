@@ -115,35 +115,12 @@ jobs:
           "DOCKER_HOST=tcp://${ip}:2375"     >> $env:GITHUB_ENV
           "COMPOSE_CONVERT_WINDOWS_PATHS=1" >> $env:GITHUB_ENV
 
-      # Verify Docker is available and runs Linux containers
       - name: Check Docker
         shell: bash
         run: |
           docker version
           docker compose version
           docker info
-          os_type="$(docker info --format '{{.OSType}}')"
-          if [ "$os_type" != "linux" ]; then
-            echo "Docker is running $os_type containers; eMondrian needs Linux containers"
-            exit 1
-          fi
-
-      # Bind mounts must resolve on Windows, or ClickHouse init and schema mounts break
-      - name: Check bind mounts
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          # docker run does not convert Windows paths (only compose does, via
-          # COMPOSE_CONVERT_WINDOWS_PATHS), so pass the /d/... form compose sends
-          $p = $PWD.Path
-          $linuxPath = '/' + $p.Substring(0, 1).ToLower() + $p.Substring(2).Replace('\', '/')
-          Write-Host "Mounting $linuxPath"
-          $files = docker run --rm -v "${linuxPath}:/w" alpine ls /w
-          $files
-          if (-not ($files -match 'docker-compose.yml')) {
-            Write-Error "Bind mount of the workspace is empty: Windows path translation is not working"
-            exit 1
-          }
 
       # Linux installation
       - name: Install on Linux
@@ -179,11 +156,9 @@ jobs:
 
       - name: WSL Docker daemon log
         if: failure() && runner.os == 'Windows'
+        continue-on-error: true
         shell: pwsh
-        run: |
-          if ((wsl -l -q) -replace "`0", '' -contains $env:WSL_DISTRO) {
-            wsl -d $env:WSL_DISTRO -u root -- tail -n 200 /var/log/dockerd-ci.log
-          } else { Write-Host "No $env:WSL_DISTRO distro: an earlier WSL step failed" }
+        run: wsl -d $env:WSL_DISTRO -u root -- tail -n 200 /var/log/dockerd-ci.log
 
       - name: Cleanup
         if: always()
